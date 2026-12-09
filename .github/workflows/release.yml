@@ -3,6 +3,13 @@
 #
 # Run it from the Actions tab (Release → Run workflow) after raising the
 # version in Cargo.toml, or push a tag like v0.2.0 that matches it.
+#
+# Versions are MAJOR.MINOR.PATCH, raised once per published release:
+#   MINOR (0.3.0, 0.4.0): the release adds, changes or removes anything
+#                         users can see. PATCH goes back to 0.
+#   PATCH (0.3.1, 0.3.2): the release only fixes bugs in the current one.
+#   MAJOR (1.0.0):        when Vertika is considered stable.
+# Batch work into releases instead of releasing every fix.
 name: Release
 
 on:

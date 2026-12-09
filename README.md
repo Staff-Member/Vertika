@@ -2,7 +2,11 @@
 
 A fast, native webtoon and manga reader for Windows.
 
-<!-- screenshots -->
+![Library](docs/screenshots/library.jpg)
+
+| Browse a source | Series page | Reader |
+| --- | --- | --- |
+| ![Browse](docs/screenshots/browse.jpg) | ![Series page](docs/screenshots/series.jpg) | ![Reader](docs/screenshots/reader.jpg) |
 
 ## Features
 

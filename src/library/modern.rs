@@ -299,25 +299,6 @@ impl Library {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     super::chrome::window_buttons(ui);
                     ui.add_space(6.0);
-                    match self.updating {
-                        Some((done, total)) => {
-                            ui.label(RichText::new(format!("Checking for new chapters {done}/{total}")).color(theme::MUTED));
-                            ui.spinner();
-                        }
-                        None => {
-                            let last = self.last_update_check();
-                            let text = match last {
-                                Some(t) => format!("Checked {} · Check now", ago(Some(t))),
-                                None => "Check for new chapters".to_owned(),
-                            };
-                            if theme::button(ui, Some(Icon::Refresh), &text, Kind::Ghost)
-                                .on_hover_text("Check every online series in the library for new chapters (completed ones are skipped)")
-                                .clicked()
-                            {
-                                self.update_library();
-                            }
-                        }
-                    }
                     if self.scanning {
                         ui.label(RichText::new("Scanning folders").color(theme::MUTED));
                         ui.spinner();
@@ -741,6 +722,27 @@ impl Library {
                             ui.close();
                         }
                     });
+                    match self.updating {
+                        Some((done, total)) => {
+                            ui.label(RichText::new(format!("Checking {done}/{total}")).color(theme::MUTED));
+                            ui.spinner();
+                        }
+                        None => {
+                            let tip = match self.last_update_check() {
+                                Some(t) => format!(
+                                    "Check every online series for new chapters (completed ones are skipped). Last checked {}.",
+                                    ago(Some(t))
+                                ),
+                                None => "Check every online series for new chapters (completed ones are skipped)".to_owned(),
+                            };
+                            if theme::button(ui, Some(Icon::Refresh), "Check for new chapters", Kind::Secondary)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                self.update_library();
+                            }
+                        }
+                    }
                     let picking = !self.picked.is_empty();
                     if theme::button(ui, Some(Icon::Check), "Select", if picking { Kind::Selected } else { Kind::Secondary })
                         .on_hover_text("Or Ctrl-click covers; Shift-click selects a range")

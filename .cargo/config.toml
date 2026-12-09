@@ -1,0 +1,5 @@
+# The Windows build may use AVX2, FMA and BMI (x86-64-v3: CPUs from about
+# 2013 on), so everything, not only the decoders that pick their own fast
+# paths at run time, is compiled for them.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

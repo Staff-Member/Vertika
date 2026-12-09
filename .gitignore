@@ -1,0 +1,10 @@
+/target
+# Real comics used for local testing; never commit them.
+/Samples/
+/samples/
+*.cbz
+*.cbr
+/dist/
+
+# What `vertika --check-sources` writes.
+source-check.txt

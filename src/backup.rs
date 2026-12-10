@@ -110,6 +110,7 @@ impl<'a> Msg<'a> {
 fn source_id(name: &str) -> Option<&'static str> {
     Some(match name {
         "Asura Scans" => "asura",
+        "Drake Scans" => "drake",
         "Flame Comics" => "flame",
         "TCB Scans" => "tcb",
         "QiScans" => "qiscans",
@@ -133,6 +134,9 @@ fn series_key(source: &str, url: &str) -> String {
         "qiscans" if !url.starts_with('/') && !url.starts_with("series/") => format!("/series/{url}"),
         // "/comics/title/" -> "/comics/title"
         "thunder" => format!("/{}", url.trim_matches('/')),
+        // The old WordPress site's "/manga/title/" (or the new site's
+        // "/series/comic/title") -> "/series/comic/title"
+        "drake" => format!("/series/comic/{}", url.trim_matches('/').rsplit('/').next().unwrap_or(url)),
         _ if url.starts_with('/') => url.to_owned(),
         _ => format!("/{url}"),
     }
@@ -308,6 +312,8 @@ mod tests {
         assert_eq!(series_key("vortex", "absolute-domination#394"), "/series/absolute-domination");
         assert_eq!(series_key("qiscans", "4190634673-eleceed"), "/series/4190634673-eleceed");
         assert_eq!(series_key("thunder", "/comics/some-title/"), "/comics/some-title");
+        assert_eq!(series_key("drake", "/manga/beast-evolution/"), "/series/comic/beast-evolution");
+        assert_eq!(series_key("drake", "/series/comic/beast-evolution"), "/series/comic/beast-evolution");
         assert_eq!(series_key("asura", "/series/overgeared"), "/series/overgeared");
         assert_eq!(chapter_key("series/x/chapters/chapter-1"), "/series/x/chapters/chapter-1");
         assert_eq!(source_id("ManhuaPlus (Unoriginal)"), Some("manhuaplus"));

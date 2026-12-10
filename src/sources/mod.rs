@@ -11,6 +11,7 @@
 //! are stored as `vertika://<source>/<key>` paths.
 
 mod asura;
+mod drake;
 pub mod edge;
 mod ezmanhwa;
 mod flame;
@@ -117,6 +118,7 @@ pub fn all() -> &'static [Arc<dyn Source>] {
     ALL.get_or_init(|| {
         let mut all: Vec<Arc<dyn Source>> = vec![
             Arc::new(asura::Asura::new()),
+            Arc::new(drake::Drake::new()),
             Arc::new(flame::Flame::new()),
             Arc::new(kodoku::Kodoku::new()),
             Arc::new(liliana::Liliana::manhuaplus()),

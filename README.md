@@ -16,7 +16,7 @@ A fast, native webtoon and manga reader for Windows.
 - **Local library.** Reads folders of images and CBZ/ZIP, CBR/RAR and CB7/7z
   files, with covers, categories, reading history and exact resume.
 - **Online sources.** Browse, search and follow series from Asura Scans,
-  Flame Comics, Kodoku Studio, ManhuaPlus, QiScans, StoneScape, TCB Scans,
+  Drake Scans, Flame Comics, Kodoku Studio, ManhuaPlus, QiScans, StoneScape, TCB Scans,
   Thunder Scans, Vortex Scans and Webtoons. New chapters are checked for in
   the background.
 - **Downloads.** Keep chapters for offline reading, as folders of images or

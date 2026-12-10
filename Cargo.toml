@@ -1,6 +1,6 @@
 [package]
 name = "vertika"
-version = "0.2.66"
+version = "0.3.0"
 edition = "2024"
 description = "Lightweight native webtoon / manga reader"
 license = "MIT"

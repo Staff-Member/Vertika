@@ -215,7 +215,7 @@ pub fn status_name(status: Option<SeriesStatus>) -> &'static str {
 
 pub type Id = i64;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SeriesRow {
     pub id: Id,
     pub title: String,

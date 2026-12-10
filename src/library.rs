@@ -222,6 +222,52 @@ pub fn preferred_group(chapters: &[ChapterRow], active: Option<&str>) -> Option<
         .map(|(g, _)| g.to_owned())
 }
 
+/// A series title reduced to what two sites would agree on, to spot the
+/// same series twice: lower case, letters and digits only, without
+/// bracketed notes ("(Official)", "[Remake]"), a leading "The", or the
+/// difference between "&" and "and". Empty when nothing is left.
+pub fn title_key(title: &str) -> String {
+    let mut plain = String::with_capacity(title.len());
+    let mut depth = 0u32;
+    for ch in title.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '&' if depth == 0 => plain.push_str(" and "),
+            // An apostrophe joins its word ("Mercenary's"), it doesn't split it.
+            '\'' | '\u{2019}' => {}
+            _ if depth == 0 => plain.extend(ch.to_lowercase()),
+            _ => {}
+        }
+    }
+    let mut words = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    if words.peek() == Some(&"the") {
+        words.next();
+    }
+    words.collect()
+}
+
+/// Library series whose titles match another library series' (see
+/// `title_key`).
+pub fn duplicate_series(series: &[SeriesRow]) -> HashSet<Id> {
+    let mut by_key: HashMap<String, Vec<Id>> = HashMap::new();
+    for s in series {
+        let key = title_key(&s.title);
+        if !key.is_empty() {
+            by_key.entry(key).or_default().push(s.id);
+        }
+    }
+    by_key.into_values().filter(|ids| ids.len() > 1).flatten().collect()
+}
+
+/// Where a library series comes from, for the duplicate warning.
+fn series_origin(s: &SeriesRow) -> String {
+    match s.source.as_deref() {
+        Some(id) => sources::get(id).map_or_else(|| id.to_owned(), |src| src.name().to_owned()),
+        None => "a library folder".to_owned(),
+    }
+}
+
 /// Chapters that repeat an earlier chapter's number. Of each set, the one
 /// kept is the one read/downloaded (preferring most recently read), else
 /// the one matching the series' preferred scanlation group, else the first.
@@ -485,10 +531,12 @@ enum Show {
     Downloaded,
     Online,
     Local,
+    /// Series whose title matches another library series'.
+    Duplicates,
 }
 
 impl Show {
-    const ALL: [Show; 5] = [Show::All, Show::Unread, Show::Downloaded, Show::Online, Show::Local];
+    const ALL: [Show; 6] = [Show::All, Show::Unread, Show::Downloaded, Show::Online, Show::Local, Show::Duplicates];
 
     fn name(self) -> &'static str {
         match self {
@@ -497,6 +545,7 @@ impl Show {
             Show::Downloaded => "Downloaded",
             Show::Online => "Online",
             Show::Local => "Local",
+            Show::Duplicates => "Duplicates",
         }
     }
 
@@ -507,8 +556,25 @@ impl Show {
             Show::Downloaded => "downloaded",
             Show::Online => "online",
             Show::Local => "local",
+            Show::Duplicates => "duplicates",
         }
     }
+}
+
+/// A series about to be added whose title matches series already in the
+/// library: the warning waits for Add anyway, Open or Cancel.
+struct DuplicateAdd {
+    title: String,
+    existing: Vec<SeriesRow>,
+    then: AddThen,
+}
+
+/// What Add anyway does.
+enum AddThen {
+    /// A Browse result, from the source at this index.
+    Result(usize, SeriesInfo),
+    /// A series that is already known (its page's Add to library).
+    Series(SeriesRow),
 }
 
 pub struct Library {
@@ -628,6 +694,11 @@ pub struct Library {
     /// Series with downloaded chapters, for the number of downloads it was
     /// worked out from.
     downloaded_series: (u64, HashSet<Id>),
+    /// Library series whose title matches another's (whole library, not
+    /// only the open category).
+    duplicate_ids: HashSet<Id>,
+    /// The "already in your library" warning, while it's open.
+    duplicate_add: Option<DuplicateAdd>,
     /// A category being named in the side menu.
     new_category: Option<String>,
     /// The side menu's name box was just opened and should take the keyboard
@@ -813,6 +884,8 @@ impl Library {
             category_counts: HashMap::new(),
             library_count: 0,
             downloaded_series: (u64::MAX, HashSet::new()),
+            duplicate_ids: HashSet::new(),
+            duplicate_add: None,
             new_category: None,
             new_category_focus: false,
             menu_new_category: None,
@@ -924,11 +997,14 @@ impl Library {
             self.category = None;
             self.series = db::list_series(&self.conn, None).unwrap_or_default();
         }
-        self.library_count = if self.category.is_none() {
-            self.series.len()
+        if self.category.is_none() {
+            self.library_count = self.series.len();
+            self.duplicate_ids = duplicate_series(&self.series);
         } else {
-            db::list_series(&self.conn, None).map_or(0, |l| l.len())
-        };
+            let all = db::list_series(&self.conn, None).unwrap_or_default();
+            self.library_count = all.len();
+            self.duplicate_ids = duplicate_series(&all);
+        }
         self.category_counts = db::category_counts(&self.conn).unwrap_or_default();
         let mut genres: Vec<(String, Vec<Id>)> = db::genre_members(&self.conn).unwrap_or_default().into_iter().collect();
         genres.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
@@ -1365,18 +1441,51 @@ impl Library {
     }
 
     /// Adds a browse result to the library (or takes it out) without
-    /// opening it; an unknown series' details are fetched first.
+    /// opening it; an unknown series' details are fetched first. Adding one
+    /// whose title matches a library series asks first.
     fn toggle_result(&mut self, r: &SeriesInfo) {
-        let source = sources::all()[self.browse.source].clone();
-        let known = db::series_by_path(&self.conn, &sources::path_for(source.id(), &r.key)).ok().flatten();
         let inside = self.browse.in_library.contains(&r.key);
+        if !inside {
+            let existing = self.library_matches(&r.title, None);
+            if !existing.is_empty() {
+                self.duplicate_add =
+                    Some(DuplicateAdd { title: r.title.clone(), existing, then: AddThen::Result(self.browse.source, r.clone()) });
+                return;
+            }
+        }
+        self.toggle_result_now(self.browse.source, r, inside);
+    }
+
+    /// Library series (other than `except`) whose title matches `title`.
+    fn library_matches(&self, title: &str, except: Option<Id>) -> Vec<SeriesRow> {
+        let key = title_key(title);
+        if key.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<SeriesRow> = db::list_series(&self.conn, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| Some(s.id) != except && title_key(&s.title) == key)
+            .collect();
+        found.sort_by_key(|s| s.id);
+        found
+    }
+
+    fn toggle_result_now(&mut self, source_index: usize, r: &SeriesInfo, inside: bool) {
+        let Some(source) = sources::all().get(source_index).cloned() else { return };
+        // The marks belong to the source being browsed; the warning may have
+        // stayed open while another was picked.
+        let marks = self.browse.source == source_index;
+        let known = db::series_by_path(&self.conn, &sources::path_for(source.id(), &r.key)).ok().flatten();
         match known {
             Some(id) => {
                 let _ = db::set_in_library(&self.conn, id, !inside);
-                if inside {
-                    self.browse.in_library.remove(&r.key);
-                } else {
-                    self.browse.in_library.insert(r.key.clone());
+                if marks {
+                    if inside {
+                        self.browse.in_library.remove(&r.key);
+                    } else {
+                        self.browse.in_library.insert(r.key.clone());
+                    }
                 }
                 self.reload();
             }
@@ -1733,6 +1842,62 @@ impl Library {
                     }
                 }
             }
+        }
+    }
+
+    /// The warning shown before adding a series whose title matches one
+    /// already in the library.
+    fn duplicate_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(d) = &self.duplicate_add else { return };
+        let mut open = true;
+        let mut add = false;
+        let mut cancel = false;
+        let mut show = None;
+        egui::Window::new("Already in your library?")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label(format!("“{}” looks like a series you already have:", d.title));
+                ui.add_space(8.0);
+                for s in &d.existing {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&s.title).strong());
+                            ui.label(RichText::new(format!("From {}", series_origin(s))).color(theme::MUTED).small());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, None, "Open", Kind::Secondary).clicked() {
+                                show = Some(s.id);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::button(ui, Some(theme::Icon::Plus), "Add anyway", Kind::Primary).clicked() {
+                        add = true;
+                    }
+                    if theme::button(ui, None, "Cancel", Kind::Ghost).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if let Some(id) = show {
+            self.duplicate_add = None;
+            actions.push(Action::ShowSeries(id));
+        } else if add {
+            match self.duplicate_add.take().map(|d| d.then) {
+                Some(AddThen::Result(source, r)) => self.toggle_result_now(source, &r, false),
+                Some(AddThen::Series(s)) => self.set_series_in_library(&s, true),
+                None => {}
+            }
+        } else if cancel || !open {
+            self.duplicate_add = None;
         }
     }
 
@@ -3020,6 +3185,46 @@ fn with_source(name: &str, e: &sources::NetError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_keys_match_the_same_series_across_sites() {
+        let same = [
+            ("The Regressed Mercenary's Machinations", "Regressed Mercenary’s Machinations"),
+            ("Solo Max-Level Newbie", "solo max level newbie"),
+            ("Overgeared", "Overgeared (Official)"),
+            ("Return of the Mount Hua Sect [Remake]", "Return of the Mount Hua Sect"),
+            ("Sword & Magic", "Sword and Magic"),
+            ("I Am the Fated Villain", "I am the fated villain!"),
+        ];
+        for (a, b) in same {
+            assert_eq!(title_key(a), title_key(b), "{a} / {b}");
+        }
+        let different = [("Eleceed", "Elected"), ("Theater of War", "Ater of War"), ("Solo Leveling", "Solo Leveling Ragnarok")];
+        for (a, b) in different {
+            assert_ne!(title_key(a), title_key(b), "{a} / {b}");
+        }
+        assert_eq!(title_key("(Official)"), "");
+        assert_eq!(title_key("나 혼자만 레벨업"), title_key("나 혼자만 레벨업 (Official)"));
+    }
+
+    #[test]
+    fn duplicate_series_finds_only_matching_titles() {
+        let row = |id: Id, title: &str, source: Option<&str>| SeriesRow {
+            id,
+            title: title.into(),
+            source: source.map(Into::into),
+            ..Default::default()
+        };
+        let series = [
+            row(1, "Overgeared", Some("asura")),
+            row(2, "Eleceed", Some("asura")),
+            row(3, "Overgeared (Official)", Some("flame")),
+            row(4, "(Official)", Some("flame")),
+            row(5, "[Official]", None),
+        ];
+        assert_eq!(duplicate_series(&series), HashSet::from([1, 3]));
+        assert_eq!(series_origin(&series[4]), "a library folder");
+    }
 
     #[test]
     fn chapter_numbers_and_duplicates() {

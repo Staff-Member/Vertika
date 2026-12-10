@@ -210,6 +210,7 @@ impl Library {
         let mut actions = Vec::new();
         self.migration_window(&ui.ctx().clone());
         self.cover_editor_window(&ui.ctx().clone());
+        self.duplicate_window(&ui.ctx().clone(), &mut actions);
         if let Some(id) = self.show.take() {
             actions.push(Action::ShowSeries(id));
             if series.is_some() {
@@ -591,6 +592,7 @@ impl Library {
             Show::Downloaded => self.downloaded_series.1.contains(&s.id),
             Show::Online => s.source.is_some(),
             Show::Local => s.source.is_none(),
+            Show::Duplicates => self.duplicate_ids.contains(&s.id),
         }
     }
 
@@ -622,6 +624,7 @@ impl Library {
         let n_downloaded = counts[2];
         let n_online = counts[3];
         let n_local = counts[4];
+        let n_duplicates = counts[5];
 
         let is_show_visible = |f: Show| -> bool {
             match f {
@@ -629,6 +632,7 @@ impl Library {
                 Show::Downloaded => n_downloaded > 0,
                 Show::Online => n_online > 0 && n_local > 0,
                 Show::Local => n_local > 0,
+                Show::Duplicates => n_duplicates > 0,
             }
         };
 
@@ -642,6 +646,11 @@ impl Library {
             Sort::Title => {}
             Sort::Recent => shown.sort_by_key(|s| std::cmp::Reverse(s.last_read_at)),
             Sort::Updated => shown.sort_by_key(|s| std::cmp::Reverse(s.updated_at)),
+        }
+        if show == Show::Duplicates {
+            // Each series next to its match (stable, so the sort above
+            // still orders the copies within a pair).
+            shown.sort_by_cached_key(|s| super::title_key(&s.title));
         }
         self.grid_order = shown.iter().map(|s| s.id).collect();
         // Only what's on screen stays picked, so a bulk action never reaches
@@ -1282,7 +1291,7 @@ impl Library {
                             theme::sized_button(ui, Some(Icon::Check), "All caught up", Kind::Secondary, 40.0);
                         }
                         if !series.in_library && theme::sized_button(ui, Some(Icon::Plus), "Add to library", Kind::Secondary, 40.0).clicked() {
-                            self.set_series_in_library(&series, true);
+                            self.add_series_checked(&series);
                         }
                         if online && !unread_online.is_empty()
                             && theme::sized_button(ui, Some(Icon::Download), &format!("Download unread ({})", unread_online.len()), Kind::Secondary, 40.0).clicked()
@@ -1454,7 +1463,19 @@ impl Library {
         });
     }
 
-    fn set_series_in_library(&mut self, series: &SeriesRow, on: bool) {
+    /// The series page's Add to library: asks first when the title matches
+    /// a series already in the library.
+    fn add_series_checked(&mut self, series: &SeriesRow) {
+        let existing = self.library_matches(&series.title, Some(series.id));
+        if existing.is_empty() {
+            self.set_series_in_library(series, true);
+        } else {
+            self.duplicate_add =
+                Some(super::DuplicateAdd { title: series.title.clone(), existing, then: super::AddThen::Series(series.clone()) });
+        }
+    }
+
+    pub(super) fn set_series_in_library(&mut self, series: &SeriesRow, on: bool) {
         let _ = db::set_in_library(&self.conn, series.id, on);
         if let Some((_, k)) = sources::parse_path(&series.path.to_string_lossy()) {
             if on {

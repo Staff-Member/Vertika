@@ -814,8 +814,6 @@ mod tests {
         }
     }
 
-    use super::*;
-
     #[test]
     fn typical_size_skips_banners() {
         let page = |w, h, known| PageInfo { name: String::new(), width: w, height: h, known };

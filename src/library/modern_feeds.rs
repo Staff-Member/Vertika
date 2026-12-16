@@ -812,7 +812,7 @@ Right-click to hide this.",
         self.search_all = Some(SearchAll { query: query.clone(), request, found: vec![None; all.len()] });
         for (i, source) in all.iter().enumerate() {
             let (source, query) = (source.clone(), query.clone());
-            self.spawn_request(move || {
+            self.spawn_clicked(move || {
                 let res = source.search(&query, 1).map(|l| l.series).map_err(|e| with_source(source.name(), &e));
                 if res.is_ok() {
                     crate::health::resolve(source.name());

@@ -1335,6 +1335,19 @@ impl Library {
         });
     }
 
+    /// `spawn_request` for something the user just clicked (a listing, a
+    /// search, a series being opened or added): it skips the site's pacing,
+    /// as a chapter being opened does, and the library update holds back
+    /// meanwhile. On a source with many library series the hourly update
+    /// keeps the pacing queue full for minutes, and a click otherwise waited
+    /// at the back of it.
+    fn spawn_clicked(&self, f: impl FnOnce() -> Done + Send + 'static) {
+        self.spawn_request(move || {
+            let _foreground = net::Foreground::begin();
+            f()
+        });
+    }
+
     /// Loads the browse source's popular list, or searches it.
     fn browse_load(&mut self, query: Option<String>) {
         // The old results go at once: kept on screen while the new ones
@@ -1397,7 +1410,7 @@ impl Library {
         self.browse.request += 1;
         self.browse.loading = true;
         let request = self.browse.request;
-        self.spawn_request(move || {
+        self.spawn_clicked(move || {
             let result = match &query {
                 Some(q) => source.search(q, page),
                 None => source.popular(page),
@@ -1411,9 +1424,7 @@ impl Library {
 
     /// Fetches an online series' details and chapters into the library.
     fn fetch_details(&mut self, source: Arc<dyn Source>, key: String, show: bool) {
-        self.spawn_request(move || {
-            // A series being opened goes before the library update.
-            let _foreground = show.then(net::Foreground::begin);
+        self.spawn_clicked(move || {
             let result = source.series(&key);
             if result.is_ok() {
                 crate::health::resolve(source.name());
@@ -1491,7 +1502,7 @@ impl Library {
             }
             None if !inside && self.browse.adding.insert(r.key.clone()) => {
                 let key = r.key.clone();
-                self.spawn_request(move || {
+                self.spawn_clicked(move || {
                     let result = source.series(&key);
                     if result.is_ok() {
                         crate::health::resolve(source.name());
@@ -1516,7 +1527,7 @@ impl Library {
         self.migration = Some(Migration { from, query: query.clone(), request, found: vec![None; all.len()], moving: None });
         for (i, source) in all.iter().enumerate() {
             let (source, query) = (source.clone(), query.clone());
-            self.spawn_request(move || {
+            self.spawn_clicked(move || {
                 let res = source.search(&query, 1);
                 if res.is_ok() {
                     crate::health::resolve(source.name());
@@ -1960,7 +1971,7 @@ impl Library {
         let from = m.from;
         if let Some((source, key)) = pick {
             m.moving = Some(key.clone());
-            self.spawn_request(move || {
+            self.spawn_clicked(move || {
                 let res = source.series(&key);
                 if res.is_ok() {
                     crate::health::resolve(source.name());

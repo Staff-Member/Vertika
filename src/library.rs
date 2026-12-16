@@ -2845,9 +2845,34 @@ fn run_update(bg: &Background, db_path: &Path, done: &Sender<Done>, ctx: &egui::
     ctx.request_repaint();
 }
 
+/// How often every series of a source is checked, even when the source can
+/// say which ones changed (see `Source::changed_since`): catches what that
+/// can't see, such as a paid chapter turning free or a chapter taken down.
+const FULL_UPDATE_EVERY: i64 = 24 * 3600;
+
+/// What a source's thread in the library update sends back.
+enum UpdateMsg {
+    /// One series: its details, or `None` when it was left alone because the
+    /// source said it hadn't changed.
+    Series { id: &'static str, name: &'static str, path: String, key: String, r: Result<Option<SeriesDetails>, String> },
+    /// All of a source's series are done; `full` when every one was checked.
+    SourceDone { id: &'static str, full: bool },
+}
+
+/// What the library update keeps per source between runs (in settings).
+fn update_keys(id: &str) -> [String; 3] {
+    [format!("update_since:{id}"), format!("full_update:{id}"), format!("update_retry:{id}")]
+}
+
 /// The library update itself (see `run_update`).
+///
+/// A source that can say which series changed since its last check (Asura
+/// Scans, from its latest-updates list) has only those fetched, plus any
+/// that failed last time; every series is still checked once a day, and
+/// whenever the source can't tell.
 fn update(db_path: &Path, paths: Vec<String>, done: &Sender<Done>, ctx: &egui::Context) -> UpdateResult {
     let mut result = UpdateResult::default();
+    let started = db::now();
     let total = paths.len();
     let mut conn = match db::open(db_path) {
         Ok(c) => c,
@@ -2863,41 +2888,98 @@ fn update(db_path: &Path, paths: Vec<String>, done: &Sender<Done>, ctx: &egui::C
             None => result.failed.push(format!("{path}: unknown source")),
         }
     }
+    // Per source: when its last check started (unless a full one is due),
+    // the series that failed then, and the chapters the library has.
+    let plans: HashMap<&'static str, (Option<i64>, HashSet<String>, HashSet<String>)> = by_source
+        .keys()
+        .map(|&id| {
+            let [since_key, full_key, retry_key] = update_keys(id);
+            let setting = |key: &str| db::get_setting(&conn, key).ok().flatten();
+            let full_at = setting(&full_key).and_then(|v| v.parse::<i64>().ok());
+            let since = setting(&since_key)
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|_| full_at.is_some_and(|t| (0..FULL_UPDATE_EVERY).contains(&(started - t))));
+            let retry = setting(&retry_key).map(|v| v.lines().map(str::to_owned).collect()).unwrap_or_default();
+            // The chapters already in the library, when the source may be
+            // asked what changed.
+            let have = match since {
+                Some(_) => db::library_chapter_paths(&conn, id).unwrap_or_default(),
+                None => HashSet::new(),
+            };
+            (id, (since, retry, have))
+        })
+        .collect();
     let (tx, rx) = channel();
     thread::scope(|scope| {
         for (source, series) in by_source.into_values() {
             let tx = tx.clone();
+            let (since, retry, have) = plans.get(source.id()).cloned().unwrap_or_default();
             scope.spawn(move || {
                 net::background_thread();
+                let (id, name) = (source.id(), source.name());
+                let have = |key: &str| have.contains(&sources::path_for(id, key));
+                let changed = since.and_then(|since| match source.changed_since(since, &have)? {
+                    Ok(keys) => Some(keys),
+                    Err(e) => {
+                        crate::app::trace(format_args!("{name}: couldn't tell which series changed, checking them all: {e}"));
+                        None
+                    }
+                });
+                if let Some(keys) = &changed {
+                    let fetch = series.iter().filter(|(_, k)| keys.contains(k) || retry.contains(k)).count();
+                    crate::app::trace(format_args!("{name}: {fetch} of {} series changed since the last check", series.len()));
+                }
                 for (path, key) in series {
-                    let r = source.series(&key).map_err(|e| e.to_string());
-                    if tx.send((source.id(), source.name(), path, r)).is_err() {
+                    let r = match &changed {
+                        Some(keys) if !keys.contains(&key) && !retry.contains(&key) => Ok(None),
+                        _ => source.series(&key).map(Some).map_err(|e| e.to_string()),
+                    };
+                    if tx.send(UpdateMsg::Series { id, name, path, key, r }).is_err() {
                         return;
                     }
                 }
+                let _ = tx.send(UpdateMsg::SourceDone { id, full: changed.is_none() });
             });
         }
         drop(tx);
-        for (i, (id, name, path, r)) in rx.into_iter().enumerate() {
+        let mut i = 0;
+        let mut failed_keys: HashMap<&str, Vec<String>> = HashMap::new();
+        for msg in rx {
+            let (id, name, path, key, r) = match msg {
+                UpdateMsg::Series { id, name, path, key, r } => (id, name, path, key, r),
+                UpdateMsg::SourceDone { id, full } => {
+                    let [since_key, full_key, retry_key] = update_keys(id);
+                    let _ = db::set_setting(&conn, &since_key, &started.to_string());
+                    if full {
+                        let _ = db::set_setting(&conn, &full_key, &started.to_string());
+                    }
+                    let _ = db::set_setting(&conn, &retry_key, &failed_keys.remove(id).unwrap_or_default().join("\n"));
+                    continue;
+                }
+            };
+            i += 1;
             let mut found = false;
-            match r.map_err(|e| e.to_string()).and_then(|d| db::upsert_online(&mut conn, id, &d).map_err(|e| e.to_string())) {
-                Ok((_, 0)) => {
+            let upserted = r.and_then(|d| d.map(|d| db::upsert_online(&mut conn, id, &d).map_err(|e| e.to_string())).transpose());
+            match upserted {
+                Ok(None) => {}
+                Ok(Some((_, 0))) => {
                     crate::health::resolve(id);
                 }
-                Ok((_, n)) => {
+                Ok(Some((_, n))) => {
                     crate::health::resolve(id);
                     result.chapters += n;
                     result.series += 1;
                     found = true;
                 }
                 Err(e) => {
+                    failed_keys.entry(id).or_default().push(key);
                     let title = conn
                         .query_row("SELECT title FROM series WHERE path = ?1", [&path], |r| r.get::<_, String>(0))
                         .unwrap_or(path);
                     result.failed.push(format!("{title} ({name}): {e}"));
                 }
             }
-            let _ = done.send(Done::UpdateProgress { done: i + 1, total, found });
+            let _ = done.send(Done::UpdateProgress { done: i, total, found });
             ctx.request_repaint();
         }
     });

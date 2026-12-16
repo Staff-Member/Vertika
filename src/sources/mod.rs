@@ -105,6 +105,17 @@ pub trait Source: Send + Sync {
     fn unscramble(&self, _url: &str, img: image::RgbaImage) -> image::RgbaImage {
         img
     }
+    /// For the library update: the keys of the series whose chapter lists
+    /// may have changed, found in a few requests (a site's latest-updates
+    /// list) instead of one per series. A series counts as changed when it
+    /// got a chapter since `since` (seconds since 1970), or when a chapter
+    /// the list shows as readable is one `have` (given a chapter key) says
+    /// the library hasn't got: then a chapter that was locked when last
+    /// checked is fetched as soon as the site lets it be read. `None` where
+    /// the site has no such list, and an error, have every series checked.
+    fn changed_since(&self, _since: i64, _have: &dyn Fn(&str) -> bool) -> Option<NetResult<std::collections::HashSet<String>>> {
+        None
+    }
     /// Builds the web browser URL for a series or chapter key.
     fn web_url(&self, key: &str) -> Option<String> {
         let path = key.trim_start_matches('/');

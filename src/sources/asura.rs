@@ -7,7 +7,7 @@
 //! (`/series/overgeared`), and the current URL is looked up when needed (the
 //! site redirects the bare slug to it).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,6 +27,17 @@ use crate::net::{Http, encode};
 const BASE: &str = "https://asurascans.com";
 const API: &str = "https://api.asurascans.com/api";
 const PER_PAGE: u32 = 20;
+/// Allowance for the site's clock and ours not agreeing, and for a chapter
+/// that went up while the last check was running.
+const CLOCK_SLACK: i64 = 10 * 60;
+/// How far before the last check the latest-updates list is read: four
+/// times the longest early access seen (six hours), so a chapter that the
+/// site still shows as paid for a while after its early access ends is
+/// still looked for until it can be read.
+const EARLY_ACCESS_MAX: i64 = 24 * 3600;
+/// Pages of the latest-updates list read at most before checking every
+/// series instead (20 series a page; a day of updates is one or two).
+const MAX_LATEST_PAGES: u32 = 10;
 
 static ASURA_SESSION: Mutex<Option<BrowserSession>> = Mutex::new(None);
 static ASURA_SOLVE_LOCK: Mutex<()> = Mutex::new(());
@@ -156,6 +167,83 @@ impl Asura {
         self.remember(slugs);
         Ok(listing)
     }
+
+    /// See `Source::changed_since`: reads the latest-updates list (newest
+    /// chapter first) back to a day before `since`.
+    fn changed_since_list(&self, since: i64, have: &dyn Fn(&str) -> bool) -> NetResult<HashSet<String>> {
+        let now = now();
+        let mut keys = HashSet::new();
+        for page in 0..MAX_LATEST_PAGES {
+            let offset = page * PER_PAGE;
+            let v = json("Asura Scans", &self.get(&format!("{API}/series?offset={offset}&limit={PER_PAGE}&sort=latest&order=desc"))?)?;
+            if let Some((_, slugs)) = parse_list(&v) {
+                self.remember(slugs);
+            }
+            // Not understood: every series is checked instead, so this
+            // isn't reported as the site having changed.
+            match scan_latest(&v, since, now, have, &mut keys) {
+                Some(Latest::Done) => return Ok(keys),
+                Some(Latest::More) => {}
+                None => return Err(NetError::Other("Asura Scans: the latest updates list isn't in the expected order".into())),
+            }
+        }
+        Err(NetError::Other(format!("Asura Scans: more than {MAX_LATEST_PAGES} pages of updates to look through")))
+    }
+}
+
+/// What one page of the latest-updates list told `scan_latest`.
+#[derive(Debug, PartialEq)]
+enum Latest {
+    /// The page reached series last updated before anything that matters.
+    Done,
+    /// The next page is needed.
+    More,
+}
+
+/// Adds to `changed` the keys of the series on one page of the
+/// latest-updates list that got a chapter since `since`, or whose newest
+/// chapters include one that can be read now (by `now`) and that `have`
+/// says the library hasn't got. `None` for a page that isn't in
+/// newest-first order or can't be read: then nothing it says is trusted.
+///
+/// A chapter in early access is shown as paid (`is_premium`) until a little
+/// after it ends, so the time it ends can't be relied on: what counts is
+/// that the site shows it free and the library doesn't have it yet.
+fn scan_latest(v: &Value, since: i64, now: i64, have: &dyn Fn(&str) -> bool, changed: &mut HashSet<String>) -> Option<Latest> {
+    let from = since - CLOCK_SLACK;
+    // The oldest date so far: each one after it may not be newer.
+    let mut oldest = i64::MAX;
+    for s in v["data"].as_array()? {
+        let slug = s["slug"].as_str()?;
+        let key = format!("/series/{slug}");
+        let pinned = s["is_pinned"].as_bool() == Some(true);
+        let Some(last) = s["last_chapter_at"].as_str().and_then(unix_time) else {
+            // No date to go by: checked, to be safe.
+            changed.insert(key);
+            continue;
+        };
+        let missing = s["latest_chapters"].as_array().is_some_and(|cs| {
+            cs.iter()
+                .filter(|c| !locked(c, now))
+                .filter_map(|c| number_text(&c["number"]))
+                .any(|n| !have(&format!("{key}/chapter/{n}")))
+        });
+        if last >= from || missing {
+            changed.insert(key);
+        }
+        // Pinned series come first whatever their date.
+        if pinned {
+            continue;
+        }
+        if last > oldest.saturating_add(CLOCK_SLACK) {
+            return None;
+        }
+        oldest = oldest.min(last);
+        if last < from - EARLY_ACCESS_MAX {
+            return Some(Latest::Done);
+        }
+    }
+    Some(if v["meta"]["has_more"].as_bool() == Some(true) { Latest::More } else { Latest::Done })
 }
 
 /// The page data of the first Astro island whose props mention every key.
@@ -433,6 +521,10 @@ impl Source for Asura {
         self.list(page, &format!("&search={}", encode(query.trim())))
     }
 
+    fn changed_since(&self, since: i64, have: &dyn Fn(&str) -> bool) -> Option<NetResult<HashSet<String>>> {
+        Some(self.changed_since_list(since, have))
+    }
+
     fn series(&self, key: &str) -> NetResult<SeriesDetails> {
         let slug = key.trim_start_matches("/series/");
         let series_val = json("Asura Scans", &self.get(&format!("{API}/series/{slug}"))?)?;
@@ -539,6 +631,17 @@ mod tests {
         assert!(!a.pages("/series/murim-psychopath/chapter/0").unwrap().is_empty());
     }
 
+    /// `cargo test asura_live_changed -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn asura_live_changed_since() {
+        let a = Asura::new();
+        for hours in [1, 24] {
+            let keys = a.changed_since(now() - hours * 3600, &|_| true).unwrap().unwrap();
+            println!("changed in the last {hours} h: {}", keys.len());
+        }
+    }
+
     #[test]
     #[ignore]
     fn asura_live_series() {
@@ -603,6 +706,87 @@ mod tests {
         assert_eq!(p.len(), 17);
         assert_eq!(p[0].url, "https://cdn.asurascans.com/asura-images/chapters/overgeared/314/001.webp?v=1791877385");
         assert_eq!(p[1].size, Some((800, 13660)));
+    }
+
+    /// A latest-updates page: (slug, pinned, last chapter, newest chapter's
+    /// early access end, whether the site still shows it as paid). Each
+    /// series' newest chapter is number 9.
+    fn latest_page(series: &[(&str, bool, &str, &str, bool)], has_more: bool) -> Value {
+        let data: Vec<Value> = series
+            .iter()
+            .map(|(slug, pinned, last, early, premium)| {
+                serde_json::json!({
+                    "slug": slug, "title": slug, "is_pinned": pinned, "last_chapter_at": last,
+                    "latest_chapters": [{ "number": 9, "early_access_until": early, "is_premium": premium }],
+                })
+            })
+            .collect();
+        serde_json::json!({ "data": data, "meta": { "has_more": has_more } })
+    }
+
+    const LONG_AGO: &str = "2026-01-01T00:00:00Z";
+
+    #[test]
+    fn latest_list_finds_changed_series() {
+        let t = |s: &str| unix_time(s).unwrap();
+        let since = t("2026-12-15T12:00:00Z");
+        let now = t("2026-12-15T13:00:00Z");
+        // The library has chapter 9 of every series but these.
+        let lacking = ["/series/lagging/chapter/9", "/series/freed/chapter/9", "/series/locked/chapter/9", "/series/old-missing/chapter/9"];
+        let have = |k: &str| !lacking.contains(&k);
+        let page = latest_page(
+            &[
+                // Pinned: old, first anyway, and not where the list ends.
+                ("pinned", true, "2026-11-01T00:00:00Z", LONG_AGO, false),
+                ("new", false, "2026-12-15T12:30:00Z", LONG_AGO, false),
+                // Went up during the last check, within the slack.
+                ("during", false, "2026-12-15T11:55:00Z", LONG_AGO, false),
+                // Still in early access: next time.
+                ("locked", false, "2026-12-15T09:00:00Z", "2026-12-15T15:00:00Z", true),
+                // Early access is over, but the site still shows it as paid:
+                // not readable yet, so not fetched yet.
+                ("lagging", false, "2026-12-15T06:20:00Z", "2026-12-15T12:20:00Z", true),
+                // Free now and not in the library, though its early access
+                // ended before the last check: fetched.
+                ("freed", false, "2026-12-15T05:00:00Z", "2026-12-15T11:00:00Z", false),
+                // Free, and already in the library: left alone.
+                ("had", false, "2026-12-15T04:00:00Z", "2026-12-15T10:00:00Z", false),
+                ("old-missing", false, "2026-12-14T20:00:00Z", LONG_AGO, false),
+            ],
+            true,
+        );
+        let mut keys = HashSet::new();
+        assert_eq!(scan_latest(&page, since, now, &have, &mut keys), Some(Latest::More));
+        let mut got: Vec<_> = keys.iter().map(String::as_str).collect();
+        got.sort();
+        assert_eq!(got, ["/series/during", "/series/freed", "/series/new", "/series/old-missing"]);
+
+        // An hour later the site shows the lagging one free: fetched then.
+        let page = latest_page(&[("lagging", false, "2026-12-15T06:20:00Z", "2026-12-15T12:20:00Z", false)], false);
+        let mut keys = HashSet::new();
+        scan_latest(&page, now, now + 3600, &have, &mut keys);
+        assert!(keys.contains("/series/lagging"));
+
+        // A series from before anything that matters ends the walk.
+        let page = latest_page(&[("older", false, "2026-12-13T00:00:00Z", LONG_AGO, false)], true);
+        let mut keys = HashSet::new();
+        assert_eq!(scan_latest(&page, since, now, &have, &mut keys), Some(Latest::Done));
+        assert!(keys.is_empty());
+        // So does the end of the list.
+        let page = latest_page(&[("recent", false, "2026-12-15T10:00:00Z", LONG_AGO, false)], false);
+        assert_eq!(scan_latest(&page, since, now, &have, &mut HashSet::new()), Some(Latest::Done));
+    }
+
+    #[test]
+    fn latest_list_out_of_order_is_not_trusted() {
+        let since = unix_time("2026-12-15T12:00:00Z").unwrap();
+        let have = |_: &str| true;
+        let page = latest_page(
+            &[("a", false, "2026-12-14T12:00:00Z", LONG_AGO, false), ("b", false, "2026-12-15T12:30:00Z", LONG_AGO, false)],
+            true,
+        );
+        assert_eq!(scan_latest(&page, since, since + 3600, &have, &mut HashSet::new()), None);
+        assert_eq!(scan_latest(&serde_json::json!({ "error": "x" }), since, since, &have, &mut HashSet::new()), None);
     }
 
     #[test]

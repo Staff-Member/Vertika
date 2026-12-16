@@ -603,6 +603,17 @@ pub fn upsert_online(
     Ok((id, new))
 }
 
+/// Paths of the chapters (not missing) of the library's series from
+/// `source`, for the library update to see what it already has.
+pub fn library_chapter_paths(conn: &Connection, source: &str) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let prefix = crate::sources::path_for(source, "");
+    let mut st = conn.prepare(
+        "SELECT c.path FROM chapters c JOIN series s ON s.id = c.series_id
+         WHERE s.in_library = 1 AND c.missing = 0 AND substr(s.path, 1, length(?1)) = ?1",
+    )?;
+    st.query_map([prefix], |r| r.get(0))?.collect()
+}
+
 /// Paths of the online series in the library, for checking for new chapters.
 /// Completed series (by the user's status, else the site's) are left out;
 /// their page's "Check for new chapters" still checks them.

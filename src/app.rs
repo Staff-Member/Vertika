@@ -202,7 +202,7 @@ const IDLE_HIDE: Duration = Duration::from_millis(1500);
 /// Where a library chapter of `pages` pages opens: where it was left, but
 /// from the top again once it was finished. A place past the end (the
 /// chapter has fewer pages than when it was read) becomes its last page.
-fn start_anchor(row: &ChapterRow, pages: usize) -> (usize, f64) {
+pub(crate) fn start_anchor(row: &ChapterRow, pages: usize) -> (usize, f64) {
     if row.read && row.progress.0 + 1 >= pages {
         (0, 0.0)
     } else if row.progress.0 >= pages {

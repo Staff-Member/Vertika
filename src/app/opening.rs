@@ -1,8 +1,8 @@
 //! Opening a chapter goes straight to the reader as soon as the chapter is
 //! loaded. Only when that takes longer than `SHOW_AFTER` (a site that's slow
 //! to answer, a big archive) does the window fade to a cover (series art,
-//! titles, a spinner) meanwhile, which fades again once the first screen of
-//! pages is drawn. The opening's step-by-step timing goes to the
+//! titles, a spinner) meanwhile, which fades again once the page at the top
+//! is drawn. The opening's step-by-step timing goes to the
 //! chapter-open log either way.
 
 use std::path::Path;
@@ -61,9 +61,9 @@ impl Opening {
         self.reveal.get_or_insert_with(Instant::now);
     }
 
-    /// True while the opening cover still hides the strip before the first screen is shown.
+    /// True until the first screen is drawn (or takes too long).
     pub(super) fn blocks_neighbour(&self) -> bool {
-        self.log.live() && self.reveal.is_none()
+        self.log.live() && self.loaded.is_none_or(|t| t.elapsed() <= COVER_AT_MOST)
     }
 }
 
@@ -125,7 +125,7 @@ impl ReaderApp {
     }
 
     /// After the frame's uploads: notes first-screen pages as they're drawn,
-    /// and lifts the cover once all of them are.
+    /// and lifts the cover once the topmost is (the others show as they come).
     pub(super) fn opening_progress(&mut self, wanted: &[usize], visible: usize) {
         let (Some(o), Some(open)) = (&mut self.opening, &self.open) else { return };
         if o.loaded.is_none() || !o.log.live() || visible == 0 {
@@ -147,6 +147,9 @@ impl ReaderApp {
             } else {
                 all = false;
             }
+        }
+        if wanted.first().is_some_and(|p| o.noted.contains(p)) {
+            o.lift();
         }
         if all {
             o.log.finish(&format!("first screen drawn (pages {:?})", &wanted[..visible.min(wanted.len())]));

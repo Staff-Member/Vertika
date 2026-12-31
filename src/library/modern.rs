@@ -869,6 +869,9 @@ impl Library {
     /// Up to four unfinished chapters read within the last week, latest first, one per series.
     fn continue_row(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let items = self.continue_items();
+        for r in &items {
+            self.ahead.likely(&r.chapter);
+        }
         if items.is_empty() {
             return;
         }
@@ -952,10 +955,28 @@ impl Library {
         }
     }
 
-    fn continue_series(&self, s: &SeriesRow, actions: &mut Vec<Action>) {
+    /// The chapter a series' Continue button opens.
+    fn continue_chapter(&self, s: &SeriesRow) -> Option<ChapterRow> {
         let chapters = db::chapters(&self.conn, s.id).unwrap_or_default();
-        if let Some(c) = Self::next_to_read(&chapters).or(chapters.last()) {
-            actions.push(Action::OpenChapter(c.clone()));
+        Self::next_to_read(&chapters).or(chapters.last()).cloned()
+    }
+
+    fn continue_series(&self, s: &SeriesRow, actions: &mut Vec<Action>) {
+        actions.extend(self.continue_chapter(s).map(Action::OpenChapter));
+    }
+
+    /// The pointer is on a series' card: the chapter its Continue button
+    /// opens is got ready once the pointer rests.
+    fn hover_series(&mut self, s: &SeriesRow) {
+        // Series and chapter ids overlap; negative ones are series.
+        match self.ahead.rested(-s.id, std::time::Instant::now()) {
+            Ok(true) => {
+                if let Some(c) = self.continue_chapter(s) {
+                    self.ahead.now(&c);
+                }
+            }
+            Ok(false) => {}
+            Err(left) => self.ctx.request_repaint_after(left),
         }
     }
 
@@ -1026,6 +1047,9 @@ impl Library {
             painter.galley(pos2(rect.left(), cover.bottom() + 8.0), truncated(&painter, &s.title, FontId::proportional(13.5), theme::TEXT, w), theme::TEXT);
         }
         egui::Popup::menu(&dots_resp).show(|ui| self.series_menu(ui, s, actions));
+        if ui.rect_contains_pointer(cover) {
+            self.hover_series(s);
+        }
         if check_resp.clicked() {
             let m = ui.input(|i| i.modifiers);
             self.pick(s.id, m);
@@ -1085,6 +1109,9 @@ impl Library {
         let dots = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(30.0, 30.0));
         let dots_resp = row_icon(ui, dots, ui.scope_id().with(("ldots", s.id)), Icon::Dots, "More", theme::MUTED);
         egui::Popup::menu(&dots_resp).show(|ui| self.series_menu(ui, s, actions));
+        if ui.rect_contains_pointer(rect) {
+            self.hover_series(s);
+        }
         if play_resp.clicked() {
             self.continue_series(s, actions);
         } else if resp.clicked() {
@@ -1157,6 +1184,9 @@ impl Library {
         let Some((series, chapters, cats)) = self.open_series.clone() else { return };
         let genres = self.open_genres.clone();
         let next = Self::next_to_read(&chapters).cloned();
+        if let Some(c) = &next {
+            self.ahead.likely(c);
+        }
         let paths: Vec<_> = chapters.iter().map(|c| c.path.to_string_lossy()).collect();
         let statuses: Vec<Status> = self.downloads.statuses(paths.iter().map(|p| p.as_ref()));
         let status_by_id: HashMap<Id, usize> = chapters.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
@@ -1565,6 +1595,9 @@ impl Library {
         }
         let selected = self.selected.contains(&c.id);
         let over = ui.rect_contains_pointer(rect);
+        if over {
+            self.hover_chapter(c);
+        }
         let fill = if selected {
             Color32::from_rgb(23, 30, 48)
         } else if over {

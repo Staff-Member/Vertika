@@ -24,6 +24,7 @@ use crate::net;
 use crate::chrome;
 use crate::theme::{self, Kind};
 
+mod ahead;
 mod modern;
 mod modern_feeds;
 mod preload;
@@ -613,6 +614,8 @@ pub struct Library {
     /// (the oldest go beyond `THUMBS_KEPT`).
     thumb_order: std::collections::VecDeque<String>,
     browse: Browse,
+    /// Chapters got ready before they are clicked.
+    ahead: ahead::Ahead,
     /// An online series whose chapter list is being refreshed.
     refreshing: Option<Id>,
     /// A series screen to switch to (when its details have arrived).
@@ -836,6 +839,7 @@ impl Library {
             reading: false,
             categories_folded: false,
             browse: Browse::default(),
+            ahead: ahead::Ahead::default(),
             refreshing: None,
             show: None,
             selected: HashSet::new(),
@@ -2266,6 +2270,15 @@ impl Library {
         let _ = db::clear_history(&self.conn, series);
         self.status = Some(format!("Removed {title} from the history"));
         self.reload();
+    }
+
+    /// The pointer is on a chapter: it's got ready once the pointer rests.
+    fn hover_chapter(&mut self, c: &ChapterRow) {
+        match self.ahead.rested(c.id, Instant::now()) {
+            Ok(true) => self.ahead.now(c),
+            Ok(false) => {}
+            Err(left) => self.ctx.request_repaint_after(left),
+        }
     }
 
     pub(super) fn continue_items(&self) -> Vec<RecentRow> {

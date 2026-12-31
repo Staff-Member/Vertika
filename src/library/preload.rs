@@ -8,7 +8,7 @@ use crate::sources::SeriesDetails;
 
 /// How long the pointer rests on a result before its details are asked for:
 /// moving across the grid asks for nothing.
-const DWELL: Duration = Duration::from_millis(150);
+pub const DWELL: Duration = Duration::from_millis(150);
 
 /// How long loaded details are used instead of asking the site again.
 const FRESH: Duration = Duration::from_secs(120);

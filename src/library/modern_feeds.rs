@@ -188,6 +188,9 @@ impl Library {
         painter.galley(pos2(x, rect.top() + 13.0), truncated(painter, &u.series_title, FontId::proportional(14.5), title_color, right - x), title_color);
         let detail = format!("{} · found {}", c.title, ago(Some(u.added_at)));
         painter.galley(pos2(x, rect.top() + 36.0), truncated(painter, &detail, FontId::proportional(12.0), theme::MUTED, right - x), theme::MUTED);
+        if ui.rect_contains_pointer(rect) {
+            self.hover_chapter(c);
+        }
         let path = c.path.to_string_lossy().into_owned();
         let status = self.downloads.status(&path);
         let (state, color) = match &status {
@@ -253,6 +256,7 @@ impl Library {
                 }
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(10), theme::press_fill(theme::SURFACE2, &resp));
+                    self.hover_chapter(&r.chapter);
                 }
                 let thumb = Rect::from_min_size(rect.min + vec2(10.0, 7.0), vec2(37.0, 56.0));
                 let series = self.series_by_id(r.chapter.series_id);

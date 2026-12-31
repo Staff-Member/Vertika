@@ -272,6 +272,9 @@ impl Chapter {
     /// guess, and `probe_size` fills them in afterwards.
     fn open_remote(path: &Path, source: Arc<dyn Source>, key: &str, first: usize) -> Result<Chapter, String> {
         let list_key = format!("pages:{}", path.to_string_lossy());
+        // A chapter being got ready may be clicked meanwhile: the click then
+        // uses the list already on its way.
+        let _turn = ListTurn::take(&list_key);
         let kept = kept_page_list(&list_key);
         let from_kept = kept.is_some();
         let refs = match kept {
@@ -596,6 +599,30 @@ fn unpack_7z(path: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// its pages are in the cache.
 const PAGE_LIST_AGE: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 
+/// The page lists being fetched: one fetch per chapter at a time.
+static LISTING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LISTED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Held while a chapter's page list is looked up, fetched and kept.
+struct ListTurn(String);
+
+impl ListTurn {
+    /// Waits for another thread's fetch of the same list.
+    fn take(key: &str) -> Self {
+        let list = LISTING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = LISTED.wait_while(list, |l| l.iter().any(|k| k == key)).unwrap_or_else(|e| e.into_inner());
+        list.push(key.to_owned());
+        ListTurn(key.to_owned())
+    }
+}
+
+impl Drop for ListTurn {
+    fn drop(&mut self) {
+        LISTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+        LISTED.notify_all();
+    }
+}
+
 /// A page list fetched within `PAGE_LIST_AGE`, kept by `keep_page_list`.
 fn kept_page_list(key: &str) -> Option<Vec<PageRef>> {
     let text = String::from_utf8(cache::get_recent(key, PAGE_LIST_AGE)?).ok()?;
@@ -761,6 +788,39 @@ mod tests {
             assert!(pages.iter().all(|(_, b)| *b == png));
         }
     }
+    #[test]
+    fn one_page_list_fetch_per_chapter() {
+        use super::*;
+        let a = ListTurn::take("pages:test-a");
+        let _other = ListTurn::take("pages:test-b");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let _a = ListTurn::take("pages:test-a");
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        drop(a);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        second.join().unwrap();
+    }
+
+    /// Live: how long an Asura chapter's first page takes to be ready, cold
+    /// and got ready before.
+    #[test]
+    #[ignore]
+    fn asura_live_open_times() {
+        use super::*;
+        let path = PathBuf::from("vertika://asura/series/overgeared/chapter/100");
+        for run in ["cold", "ready"] {
+            let _foreground = crate::net::Foreground::begin();
+            let at = Instant::now();
+            let (chapter, _) = Chapter::open_at(&path, 0).unwrap();
+            let listed = at.elapsed().as_millis();
+            let bytes = chapter.read_page(0).unwrap();
+            println!("{run}: page list {listed} ms, first page ({} kB) at {} ms", bytes.len() / 1000, at.elapsed().as_millis());
+        }
+    }
+
     /// Live: a Kodoku chapter whose kept page list has links signed long
     /// ago (they last half an hour) still reads, by fetching the list again.
     #[test]

@@ -710,8 +710,11 @@ Right-click to hide this.",
         let id = r.key.bytes().fold(0i64, |h, b| h.wrapping_mul(31).wrapping_add(b as i64));
         paint_cover(ui, cover, tex, id, &r.title, 8);
         let inside = self.browse.in_library.contains(&r.key);
-        let busy = self.browse.opening.as_deref() == Some(r.key.as_str()) || self.browse.adding.contains(&r.key);
+        let busy = self.browse.adding.contains(&r.key);
         let painter = ui.painter_at(rect.expand(3.0));
+        if resp.hovered() {
+            self.hover_result(self.browse.source, r);
+        }
         if ui.rect_contains_pointer(cover) {
             painter.rect_stroke(cover, CornerRadius::same(8), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
         }
@@ -738,7 +741,7 @@ Right-click to hide this.",
         if add_resp.on_hover_text(if inside { "Remove from library" } else { "Add to library" }).clicked() {
             self.toggle_result(r);
         } else if resp.clicked() {
-            self.open_result(r, actions);
+            self.open_result(self.browse.source, r, actions);
         }
     }
 
@@ -834,6 +837,7 @@ Right-click to hide this.",
         }
         if resp.hovered() {
             ui.painter().rect_filled(rect, CornerRadius::same(8), theme::SURFACE2);
+            self.hover_result(source_index, r);
         }
         let thumb = Rect::from_min_size(rect.min + vec2(8.0, 5.0), vec2(35.0, 52.0));
         let tex = r.cover.as_deref().and_then(|url| self.thumb_from(source.clone(), url));
@@ -847,14 +851,7 @@ Right-click to hide this.",
         let sub = if in_library { "In your library" } else { "Click to open" };
         painter.text(pos2(x, rect.top() + 36.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(12.0), if in_library { theme::OK } else { theme::FAINT });
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            match known {
-                Some(id) => actions.push(Action::ShowSeries(id)),
-                None if self.browse.opening.is_none() => {
-                    self.browse.opening = Some(r.key.clone());
-                    self.fetch_details(source, r.key.clone(), true);
-                }
-                None => {}
-            }
+            self.open_result(source_index, r, actions);
         }
     }
 }

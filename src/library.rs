@@ -26,6 +26,7 @@ use crate::theme::{self, Kind};
 
 mod modern;
 mod modern_feeds;
+mod preload;
 
 /// Cover thumbnails: large enough for a big card at 150% display scale,
 /// shrunk smoothly (mipmaps) on smaller cards.
@@ -48,9 +49,10 @@ enum Done {
     /// A browse result's cover, by URL.
     Thumb { url: String, image: Option<ColorImage> },
     Results { request: u64, source: &'static str, page: u32, result: Result<Listing, String> },
-    /// A series' details and chapters; `show` opens its screen afterwards.
-    /// `add` puts it in the library.
-    Details { source: &'static str, key: String, show: bool, add: bool, result: Result<SeriesDetails, String> },
+    /// A series' details and chapters. `add` puts it in the library.
+    Details { source: &'static str, key: String, add: bool, result: Result<SeriesDetails, String> },
+    /// Details loaded ahead of a click (see `preload`).
+    Preloaded { source: &'static str, key: String, result: Result<SeriesDetails, String> },
     /// Library update progress: series checked of how many, and whether the
     /// last one checked had new chapters.
     UpdateProgress { done: usize, total: usize, found: bool },
@@ -427,8 +429,8 @@ struct Browse {
     loading: bool,
     loaded: bool,
     error: Option<String>,
-    /// The result whose details are being fetched.
-    opening: Option<String>,
+    /// Details loaded ahead for the result under the pointer.
+    preload: preload::Preload,
     /// Results being added to the library straight from the grid.
     adding: HashSet<String>,
     hide_in_library: bool,
@@ -1150,15 +1152,18 @@ impl Library {
                         }
                     }
                 }
-                Done::Details { source, key, show, add, result } => {
+                Done::Preloaded { source, key, result } => {
+                    if self.browse.preload.arrived(source, &key, result.as_ref().ok(), Instant::now()) {
+                        let _ = self.done_tx.send(Done::Details { source, key, add: false, result });
+                        self.ctx.request_repaint();
+                    }
+                }
+                Done::Details { source, key, add, result } => {
                     if add {
                         self.browse.adding.remove(&key);
                     } else {
-                        // Only this series' spinners: another one may have
-                        // been opened or refreshed since.
-                        if self.browse.opening.as_deref() == Some(key.as_str()) {
-                            self.browse.opening = None;
-                        }
+                        // Only this series' spinner: another one may have
+                        // been opened since.
                         let refreshing_this = self.refreshing.is_some_and(|id| {
                             db::series(&self.conn, id).ok().flatten().is_some_and(|s| {
                                 sources::parse_path(&s.path.to_string_lossy()).is_some_and(|(src, k)| src.id() == source && k == key)
@@ -1173,9 +1178,6 @@ impl Library {
                             crate::health::resolve(source);
                             match db::upsert_online(&mut self.conn, source, &details) {
                                 Ok((id, _)) => {
-                                    if show {
-                                        self.show = Some(id);
-                                    }
                                     if add {
                                         let _ = db::set_in_library(&self.conn, id, true);
                                         self.browse.in_library.insert(key);
@@ -1422,8 +1424,17 @@ impl Library {
         });
     }
 
-    /// Fetches an online series' details and chapters into the library.
-    fn fetch_details(&mut self, source: Arc<dyn Source>, key: String, show: bool) {
+    /// Fetches an online series' details and chapters into the library
+    /// (or uses what was loaded ahead).
+    fn fetch_details(&mut self, source: Arc<dyn Source>, key: String) {
+        if let Some(details) = self.browse.preload.take(source.id(), &key, Instant::now()) {
+            let _ = self.done_tx.send(Done::Details { source: source.id(), key, add: false, result: Ok(details) });
+            self.ctx.request_repaint();
+            return;
+        }
+        if self.browse.preload.want(source.id(), &key) {
+            return;
+        }
         self.spawn_clicked(move || {
             let result = source.series(&key);
             if result.is_ok() {
@@ -1431,7 +1442,6 @@ impl Library {
             }
             Done::Details {
                 source: source.id(),
-                show,
                 add: false,
                 result: result.map_err(|e| with_source(source.name(), &e)),
                 key,
@@ -1439,15 +1449,45 @@ impl Library {
         });
     }
 
-    /// Shows a browse result: at once if it is known, else after its details
-    /// have arrived.
-    fn open_result(&mut self, r: &SeriesInfo, actions: &mut Vec<Action>) {
-        let source = sources::all()[self.browse.source].clone();
-        if let Some(id) = db::series_by_path(&self.conn, &sources::path_for(source.id(), &r.key)).ok().flatten() {
-            actions.push(Action::ShowSeries(id));
-        } else if self.browse.opening.is_none() {
-            self.browse.opening = Some(r.key.clone());
-            self.fetch_details(source, r.key.clone(), true);
+    /// Shows a browse result at once. One never seen before starts with what
+    /// was loaded ahead, else with what the listing says; its screen then
+    /// asks for the rest as it opens.
+    fn open_result(&mut self, source_index: usize, r: &SeriesInfo, actions: &mut Vec<Action>) {
+        let source = sources::all()[source_index].id();
+        let known = db::series_by_path(&self.conn, &sources::path_for(source, &r.key)).ok().flatten();
+        let opened = known.map_or_else(
+            || match self.browse.preload.peek(source, &r.key, Instant::now()) {
+                Some(details) => db::upsert_online(&mut self.conn, source, details),
+                None => db::upsert_online(&mut self.conn, source, &SeriesDetails { series: r.clone(), chapters: Vec::new() }),
+            }
+            .map(|(id, _)| id),
+            Ok,
+        );
+        match opened {
+            Ok(id) => actions.push(Action::ShowSeries(id)),
+            Err(e) => self.status = Some(format!("Could not save series: {e}")),
+        }
+    }
+
+    /// The pointer is on a browse result: one never seen before is loaded
+    /// ahead once the pointer rests there.
+    fn hover_result(&mut self, source_index: usize, r: &SeriesInfo) {
+        let source = sources::all()[source_index].clone();
+        let now = Instant::now();
+        match self.browse.preload.hover(source.id(), &r.key, now) {
+            preload::Hover::Wait(left) => self.ctx.request_repaint_after(left),
+            preload::Hover::Nothing => {}
+            preload::Hover::Rested => {
+                let known = db::series_by_path(&self.conn, &sources::path_for(source.id(), &r.key)).ok().flatten();
+                if known.is_some() || !self.browse.preload.begin(source.id(), &r.key, now) {
+                    return;
+                }
+                let key = r.key.clone();
+                self.spawn_clicked(move || {
+                    let result = source.series(&key).map_err(|e| with_source(source.name(), &e));
+                    Done::Preloaded { source: source.id(), key, result }
+                });
+            }
         }
     }
 
@@ -1509,7 +1549,6 @@ impl Library {
                     }
                     Done::Details {
                         source: source.id(),
-                        show: false,
                         add: true,
                         result: result.map_err(|e| with_source(source.name(), &e)),
                         key,

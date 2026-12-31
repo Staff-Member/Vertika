@@ -527,8 +527,13 @@ impl Source for Asura {
 
     fn series(&self, key: &str) -> NetResult<SeriesDetails> {
         let slug = key.trim_start_matches("/series/");
-        let series_val = json("Asura Scans", &self.get(&format!("{API}/series/{slug}"))?)?;
-        let chapters_val = json("Asura Scans", &self.get(&format!("{API}/series/{slug}/chapters"))?)?;
+        // The site takes about half a second over the first of these.
+        let (series, chapters) = crate::net::both(
+            || self.get(&format!("{API}/series/{slug}")),
+            || self.get(&format!("{API}/series/{slug}/chapters")),
+        );
+        let series_val = json("Asura Scans", &series?)?;
+        let chapters_val = json("Asura Scans", &chapters?)?;
         let (details, current) = parse_series_json(key, &series_val, &chapters_val, now())
             .ok_or_else(|| changed("Asura Scans", "series"))?;
         if let Some(current) = current {

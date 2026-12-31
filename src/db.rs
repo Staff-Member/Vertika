@@ -1224,6 +1224,9 @@ mod tests {
             series: SeriesInfo { key: "/series/a".into(), title: "A".into(), ..Default::default() },
             chapters: (1..=n).map(|i| ChapterInfo { key: format!("/series/a/{i}"), title: format!("Chapter {i}"), date: Some(format!("2026-10-{i:02}")) }).collect(),
         };
+        // Opened from a listing, before its chapters are known: the first
+        // ones to arrive aren't new.
+        assert_eq!(upsert_online(&mut c, "flame", &details(0)).unwrap().1, 0);
         let (id, new) = upsert_online(&mut c, "flame", &details(3)).unwrap();
         assert_eq!(new, 0, "a first listing has nothing new");
         set_in_library(&c, id, true).unwrap();

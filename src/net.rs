@@ -94,6 +94,22 @@ impl Drop for Foreground {
     }
 }
 
+/// Runs two requests to the same site: at the same time for something the user
+/// asked for (see `Foreground`), else one after the other.
+pub fn both<A, B: Send>(a: impl FnOnce() -> A, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if FOREGROUND_HERE.with(Cell::get) == 0 {
+        return (a(), b());
+    }
+    std::thread::scope(|s| {
+        let b = s.spawn(|| {
+            let _foreground = Foreground::begin();
+            b()
+        });
+        let a = a();
+        (a, b.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    })
+}
+
 /// Marks this thread's requests as background work, which waits while a
 /// chapter opens.
 pub fn background_thread() {
@@ -658,6 +674,16 @@ pub fn encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_run_together_only_for_a_click() {
+        let here = std::thread::current().id();
+        let run = || both(|| (), || (std::thread::current().id(), FOREGROUND_HERE.with(Cell::get)));
+        assert_eq!(run().1, (here, 0));
+        let _foreground = Foreground::begin();
+        let (thread, foreground) = run().1;
+        assert!(thread != here && foreground == 1);
+    }
 
     #[test]
     fn resolves_urls() {

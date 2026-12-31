@@ -72,6 +72,7 @@ impl Listing {
     }
 }
 
+#[derive(Clone)]
 pub struct SeriesDetails {
     pub series: SeriesInfo,
     /// Oldest first.

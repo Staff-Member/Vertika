@@ -267,7 +267,7 @@ impl Library {
             });
             if let Some((source, key)) = online {
                 self.refreshing = Some(id);
-                self.fetch_details(source, key, false);
+                self.fetch_details(source, key);
             }
         }
         self.open_series.is_some()
@@ -1243,7 +1243,7 @@ impl Library {
                             Some(db::SeriesStatus::Cancelled) => (Color32::from_rgb(70, 30, 30), Color32::from_rgb(255, 150, 140)),
                         };
                         theme::badge(ui, db::status_name(series.shown_status()), fill, fg);
-                        if self.refreshing == Some(series.id) {
+                        if self.refreshing == Some(series.id) && !chapters.is_empty() {
                             theme::badge(ui, "Checking for new chapters", theme::SURFACE2, theme::MUTED);
                         }
                         for cat in &cats {
@@ -1304,7 +1304,7 @@ impl Library {
                             && let Some((source, key)) = sources::parse_path(&series.path.to_string_lossy())
                         {
                             self.refreshing = Some(series.id);
-                            self.fetch_details(source, key, false);
+                            self.fetch_details(source, key);
                         }
                         if online && let Some(url) = sources::web_url(&series.path.to_string_lossy()) {
                             if theme::sized_button(ui, None, "View on Browser", Kind::Secondary, 40.0)
@@ -1437,7 +1437,12 @@ impl Library {
             }
             ui.add_space(10.0);
             if order.is_empty() {
-                ui.label(RichText::new(if chapters.is_empty() { "No chapters yet." } else { "No chapters match." }).color(theme::MUTED));
+                let text = match (chapters.is_empty(), self.refreshing == Some(series.id)) {
+                    (true, true) => "Loading chapters…",
+                    (true, false) => "No chapters yet.",
+                    _ => "No chapters match.",
+                };
+                ui.label(RichText::new(text).color(theme::MUTED));
             }
             // Rows are all one height: only the ones in view are laid out,
             // the rest are spaces of the same size (a long series has
